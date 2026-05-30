@@ -1,0 +1,557 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Abyss — A Night at Sea</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #02040a;
+    overflow: hidden;
+    cursor: none;
+  }
+  #scene {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+  #overlay {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    pointer-events: none;
+    font-family: Georgia, 'Times New Roman', serif;
+    color: rgba(180, 195, 210, 0.35);
+    letter-spacing: 0.35em;
+    text-transform: uppercase;
+    font-size: 12px;
+    padding-bottom: 26px;
+    text-shadow: 0 0 12px rgba(0,0,0,0.9);
+    transition: opacity 2s ease;
+  }
+  #hint {
+    position: fixed;
+    top: 18px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-family: Georgia, serif;
+    color: rgba(150,170,190,0.25);
+    font-size: 11px;
+    letter-spacing: 0.2em;
+    pointer-events: none;
+    transition: opacity 3s ease;
+  }
+</style>
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <div id="overlay">Alone &nbsp;·&nbsp; Adrift &nbsp;·&nbsp; Insignificant</div>
+  <div id="hint">click to summon the storm</div>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.getElementById("scene");
+  const ctx = canvas.getContext("2d");
+  const hint = document.getElementById("hint");
+
+  let W = 0, H = 0, DPR = 1;
+  let horizon = 0;
+
+  function resize() {
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth;
+    H = window.innerHeight;
+    canvas.width = Math.floor(W * DPR);
+    canvas.height = Math.floor(H * DPR);
+    canvas.style.width = W + "px";
+    canvas.style.height = H + "px";
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    horizon = H * 0.34;
+  }
+  window.addEventListener("resize", resize);
+  resize();
+
+  // ---------------------------------------------------------------------------
+  // Utility
+  // ---------------------------------------------------------------------------
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+  const lerp = (a, b, t) => a + (b - a) * t;
+
+  // ---------------------------------------------------------------------------
+  // Wave field — a stack of perspective bands. Each band's surface height is a
+  // sum of travelling sines, giving daunting, choppy swells. Bands nearer the
+  // viewer are taller, slower and more menacing.
+  // ---------------------------------------------------------------------------
+  const WAVE_LAYERS = 9;
+
+  // Each layer has its own set of sine components for organic, non-repeating chop.
+  const layers = [];
+  for (let i = 0; i < WAVE_LAYERS; i++) {
+    const comps = [];
+    const nComp = 4;
+    for (let c = 0; c < nComp; c++) {
+      comps.push({
+        amp: rand(0.4, 1),
+        len: rand(0.0025, 0.013),   // spatial frequency
+        speed: rand(0.4, 1.4) * (Math.random() < 0.5 ? -1 : 1),
+        phase: rand(0, Math.PI * 2),
+      });
+    }
+    layers.push({ comps });
+  }
+
+  // Returns the vertical surface offset (in px) for a given layer at screen x.
+  function waveOffset(layerIndex, x, t, scale) {
+    const L = layers[layerIndex];
+    let y = 0;
+    for (const c of L.comps) {
+      y += Math.sin(x * c.len + t * c.speed + c.phase) * c.amp;
+    }
+    return y * scale;
+  }
+
+  // The principal "swell" that lifts the whole sea — the big daunting motion.
+  function bigSwell(x, t) {
+    return Math.sin(x * 0.0016 + t * 0.35) * 1.0
+         + Math.sin(x * 0.0009 - t * 0.22) * 0.7;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rain
+  // ---------------------------------------------------------------------------
+  const RAIN_COUNT = 520;
+  const rain = [];
+  function spawnDrop(d) {
+    d.x = rand(-0.1 * W, 1.1 * W);
+    d.y = rand(-H, 0);
+    d.len = rand(12, 34);
+    d.speed = rand(900, 1500);
+    d.w = rand(0.6, 1.4);
+    d.a = rand(0.18, 0.5);
+  }
+  for (let i = 0; i < RAIN_COUNT; i++) {
+    const d = {};
+    spawnDrop(d);
+    d.y = rand(0, H);
+    rain.push(d);
+  }
+  const WIND = -0.32; // rain slant (also drives sea drift)
+
+  // Splash ripples where rain meets the sea
+  const splashes = [];
+
+  // ---------------------------------------------------------------------------
+  // Lightning
+  // ---------------------------------------------------------------------------
+  let flash = 0;          // 0..1 ambient flash brightness
+  let nextStrike = rand(2.5, 6);
+  let bolt = null;        // current bolt geometry + life
+
+  function makeBolt() {
+    const startX = rand(W * 0.1, W * 0.9);
+    const segs = [{ x: startX, y: -10 }];
+    let x = startX, y = -10;
+    const endY = rand(horizon * 0.35, horizon * 0.9);
+    const steps = Math.floor(rand(9, 16));
+    for (let i = 0; i < steps; i++) {
+      x += rand(-40, 40);
+      y += (endY + 10) / steps + rand(-8, 14);
+      segs.push({ x, y });
+    }
+    // occasional forks
+    const forks = [];
+    for (let i = 2; i < segs.length - 1; i++) {
+      if (Math.random() < 0.25) {
+        const base = segs[i];
+        const fseg = [{ x: base.x, y: base.y }];
+        let fx = base.x, fy = base.y;
+        const fsteps = Math.floor(rand(2, 5));
+        for (let j = 0; j < fsteps; j++) {
+          fx += rand(-30, 30);
+          fy += rand(10, 30);
+          fseg.push({ x: fx, y: fy });
+        }
+        forks.push(fseg);
+      }
+    }
+    return { segs, forks, life: 1, peak: rand(0.85, 1) };
+  }
+
+  function triggerLightning() {
+    bolt = makeBolt();
+    flash = Math.min(1, flash + bolt.peak);
+    // distant rumble visual: a couple of double-flickers handled via life decay
+  }
+
+  // ---------------------------------------------------------------------------
+  // The raft + the man
+  // ---------------------------------------------------------------------------
+  const raft = {
+    baseX: 0,        // set in update relative to W
+    layer: 6,        // which wave layer it rides
+    scaleAtRaft: 0,
+  };
+
+  // ---------------------------------------------------------------------------
+  // Stars (few, mostly smothered by cloud)
+  // ---------------------------------------------------------------------------
+  const stars = [];
+  for (let i = 0; i < 40; i++) {
+    stars.push({ x: Math.random(), y: Math.random() * 0.5, a: rand(0.05, 0.3), tw: rand(0.5, 2) });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Rendering
+  // ---------------------------------------------------------------------------
+  function drawSky(t) {
+    const g = ctx.createLinearGradient(0, 0, 0, horizon + 40);
+    g.addColorStop(0, "#05070f");
+    g.addColorStop(0.55, "#080c16");
+    g.addColorStop(1, "#0c121d");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, horizon + 40);
+
+    // faint stars
+    for (const s of stars) {
+      const tw = 0.5 + 0.5 * Math.sin(t * s.tw + s.x * 30);
+      ctx.fillStyle = `rgba(200,215,235,${s.a * tw * 0.6})`;
+      ctx.fillRect(s.x * W, s.y * horizon, 1.3, 1.3);
+    }
+
+    // heavy cloud banks
+    for (let i = 0; i < 5; i++) {
+      const cy = horizon * (0.25 + i * 0.13);
+      const grad = ctx.createRadialGradient(
+        W * (0.3 + 0.12 * i + 0.05 * Math.sin(t * 0.1 + i)), cy, 0,
+        W * (0.3 + 0.12 * i), cy, W * 0.5
+      );
+      grad.addColorStop(0, `rgba(20,26,40,${0.5 - i * 0.06})`);
+      grad.addColorStop(1, "rgba(20,26,40,0)");
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, horizon + 30);
+    }
+  }
+
+  // Build a polyline of the wave crest for a layer, return points.
+  function crestPoints(layerIndex, t) {
+    // perspective: map layer 0 (far) just below horizon -> last layer (near) at bottom
+    const f = layerIndex / (WAVE_LAYERS - 1);
+    const ef = Math.pow(f, 1.7); // bunch bands near horizon, spread near viewer
+    const baseY = horizon + ef * (H - horizon);
+    const ampScale = lerp(2.5, 46, f);   // near waves much taller
+    const swellScale = lerp(4, 70, f);
+    const timeScale = lerp(0.6, 1.25, f);
+    const step = Math.max(6, 26 - layerIndex * 2);
+    const pts = [];
+    for (let x = -step; x <= W + step; x += step) {
+      const drift = x + t * WIND * 60 * (0.3 + f);
+      const y = baseY
+        + waveOffset(layerIndex, drift, t * timeScale, ampScale)
+        + bigSwell(drift, t) * swellScale;
+      pts.push({ x, y });
+    }
+    return { pts, baseY, f };
+  }
+
+  function drawSea(t) {
+    // Reflected horizon glow on water
+    const seaGrad = ctx.createLinearGradient(0, horizon - 10, 0, H);
+    seaGrad.addColorStop(0, "#0a1320");
+    seaGrad.addColorStop(0.4, "#070d18");
+    seaGrad.addColorStop(1, "#020509");
+    ctx.fillStyle = seaGrad;
+    ctx.fillRect(0, horizon - 10, W, H - horizon + 10);
+
+    // draw layers far -> near, each as a filled band with crest highlight
+    for (let i = 0; i < WAVE_LAYERS; i++) {
+      const { pts, f } = crestPoints(i, t);
+
+      // body fill
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k].x, pts[k].y);
+      ctx.lineTo(W + 40, H + 40);
+      ctx.lineTo(-40, H + 40);
+      ctx.closePath();
+
+      const shade = Math.floor(lerp(8, 3, f));
+      const bodyGrad = ctx.createLinearGradient(0, horizon, 0, H);
+      bodyGrad.addColorStop(0, `rgb(${shade + 6},${shade + 12},${shade + 22})`);
+      bodyGrad.addColorStop(1, `rgb(${Math.max(1, shade - 3)},${shade + 2},${shade + 6})`);
+      ctx.fillStyle = bodyGrad;
+      // brighten momentarily under lightning
+      ctx.globalAlpha = 1;
+      ctx.fill();
+
+      if (flash > 0.02) {
+        ctx.save();
+        ctx.clip();
+        const fg = ctx.createLinearGradient(0, horizon, 0, H);
+        fg.addColorStop(0, `rgba(120,140,175,${flash * 0.22 * (0.4 + f)})`);
+        fg.addColorStop(1, "rgba(120,140,175,0)");
+        ctx.fillStyle = fg;
+        ctx.fillRect(0, horizon - 20, W, H);
+        ctx.restore();
+      }
+
+      // crest foam / highlight line
+      const foamAlpha = lerp(0.05, 0.5, f);
+      ctx.lineWidth = lerp(0.7, 2.4, f);
+      ctx.strokeStyle = `rgba(${150 + flash * 80},${170 + flash * 70},${195 + flash * 50},${foamAlpha})`;
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k].x, pts[k].y);
+      ctx.stroke();
+
+      // foam flecks on the tallest near layers
+      if (f > 0.55) {
+        ctx.fillStyle = `rgba(200,215,235,${(f - 0.5) * 0.5})`;
+        for (let k = 1; k < pts.length - 1; k += 2) {
+          const slope = pts[k + 1].y - pts[k - 1].y;
+          if (slope < -3 && Math.random() < 0.3) {
+            ctx.fillRect(pts[k].x + rand(-4, 4), pts[k].y + rand(-2, 2), rand(1, 3), rand(1, 3));
+          }
+        }
+      }
+    }
+  }
+
+  // Sample the sea surface height at an x on the raft's riding layer.
+  function seaYAt(x, t, layerIndex) {
+    const f = layerIndex / (WAVE_LAYERS - 1);
+    const ef = Math.pow(f, 1.7);
+    const baseY = horizon + ef * (H - horizon);
+    const ampScale = lerp(2.5, 46, f);
+    const swellScale = lerp(4, 70, f);
+    const timeScale = lerp(0.6, 1.25, f);
+    const drift = x + t * WIND * 60 * (0.3 + f);
+    return baseY
+      + waveOffset(layerIndex, drift, t * timeScale, ampScale)
+      + bigSwell(drift, t) * swellScale;
+  }
+
+  function drawRaft(t) {
+    const x = W * 0.5 + Math.sin(t * 0.13) * W * 0.04; // slow lateral wander
+    const layerIndex = raft.layer;
+    const yHere = seaYAt(x, t, layerIndex);
+    const yLeft = seaYAt(x - 34, t, layerIndex);
+    const yRight = seaYAt(x + 34, t, layerIndex);
+    const tilt = Math.atan2(yRight - yLeft, 68); // align to local slope
+
+    ctx.save();
+    ctx.translate(x, yHere - 6);
+    ctx.rotate(tilt);
+
+    const scale = 1.0;
+    // raft logs
+    ctx.fillStyle = "#1a140d";
+    ctx.strokeStyle = "#0c0904";
+    ctx.lineWidth = 1;
+    const logW = 64 * scale, logH = 9 * scale;
+    ctx.beginPath();
+    ctx.moveTo(-logW / 2, 0);
+    ctx.lineTo(logW / 2, 0);
+    ctx.lineTo(logW / 2 - 6, logH);
+    ctx.lineTo(-logW / 2 + 6, logH);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    // plank lines
+    ctx.strokeStyle = "rgba(0,0,0,0.5)";
+    for (let i = -2; i <= 2; i++) {
+      ctx.beginPath();
+      ctx.moveTo(i * 12, 0);
+      ctx.lineTo(i * 12, logH);
+      ctx.stroke();
+    }
+
+    // a thin mast/pole
+    ctx.strokeStyle = "#0e0a06";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(logW / 2 - 12, 0);
+    ctx.lineTo(logW / 2 - 14, -34 * scale);
+    ctx.stroke();
+
+    // the man — hunched silhouette, hugging knees
+    ctx.fillStyle = "#070707";
+    ctx.beginPath();
+    // body
+    ctx.moveTo(-8, 0);
+    ctx.quadraticCurveTo(-12, -16 * scale, -4, -20 * scale); // back
+    ctx.quadraticCurveTo(0, -23 * scale, 4, -20 * scale);
+    ctx.quadraticCurveTo(10, -14 * scale, 9, 0);             // front to seat
+    ctx.closePath();
+    ctx.fill();
+    // head
+    ctx.beginPath();
+    ctx.arc(-1, -23 * scale, 4.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    // faint rim light from lightning
+    if (flash > 0.05) {
+      ctx.strokeStyle = `rgba(150,170,200,${flash * 0.6})`;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(-11, -10 * scale);
+      ctx.quadraticCurveTo(-12, -18 * scale, -5, -21 * scale);
+      ctx.stroke();
+    }
+
+    ctx.restore();
+
+    // a desperate little lantern glow on the raft
+    const glow = ctx.createRadialGradient(x + 18, yHere - 30, 0, x + 18, yHere - 30, 60);
+    const flick = 0.5 + 0.5 * Math.sin(t * 9 + Math.sin(t * 23));
+    glow.addColorStop(0, `rgba(255,170,70,${0.18 + flick * 0.08})`);
+    glow.addColorStop(1, "rgba(255,170,70,0)");
+    ctx.fillStyle = glow;
+    ctx.fillRect(x - 50, yHere - 90, 130, 120);
+  }
+
+  function drawRain(dt, t) {
+    ctx.strokeStyle = "rgba(170,190,215,0.5)";
+    ctx.lineCap = "round";
+    for (const d of rain) {
+      d.x += WIND * d.speed * dt;
+      d.y += d.speed * dt;
+      const sx = WIND * d.len;
+      ctx.globalAlpha = d.a;
+      ctx.lineWidth = d.w;
+      ctx.beginPath();
+      ctx.moveTo(d.x, d.y);
+      ctx.lineTo(d.x - sx, d.y - d.len);
+      ctx.stroke();
+
+      if (d.y > H || d.x < -0.15 * W) {
+        // splash if it lands roughly on the sea
+        if (d.y > horizon && Math.random() < 0.5) {
+          splashes.push({ x: d.x, y: clamp(d.y, horizon, H), r: 0, life: 1 });
+        }
+        spawnDrop(d);
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    // splash ripples
+    for (let i = splashes.length - 1; i >= 0; i--) {
+      const s = splashes[i];
+      s.r += 30 * dt;
+      s.life -= dt * 2.2;
+      if (s.life <= 0) { splashes.splice(i, 1); continue; }
+      ctx.strokeStyle = `rgba(180,200,220,${s.life * 0.25})`;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y, s.r, s.r * 0.35, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawLightning(dt) {
+    if (bolt) {
+      const a = bolt.life * bolt.peak;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.shadowColor = `rgba(190,210,255,${a})`;
+      ctx.shadowBlur = 24;
+
+      const drawSegs = (segs, width, alpha) => {
+        ctx.lineWidth = width;
+        ctx.strokeStyle = `rgba(220,230,255,${alpha})`;
+        ctx.beginPath();
+        ctx.moveTo(segs[0].x, segs[0].y);
+        for (let i = 1; i < segs.length; i++) ctx.lineTo(segs[i].x, segs[i].y);
+        ctx.stroke();
+      };
+      drawSegs(bolt.segs, 4.5, a);
+      drawSegs(bolt.segs, 1.6, Math.min(1, a + 0.3));
+      for (const f of bolt.forks) drawSegs(f, 2, a * 0.7);
+      ctx.restore();
+
+      bolt.life -= dt * 3.2;
+      if (bolt.life <= 0) bolt = null;
+    }
+    // ambient flash fade
+    flash = Math.max(0, flash - dt * 1.8);
+  }
+
+  function drawFlashOverlay() {
+    if (flash > 0.01) {
+      const g = ctx.createLinearGradient(0, 0, 0, H);
+      g.addColorStop(0, `rgba(160,180,220,${flash * 0.28})`);
+      g.addColorStop(0.4, `rgba(120,140,180,${flash * 0.14})`);
+      g.addColorStop(1, "rgba(100,120,160,0)");
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    }
+  }
+
+  function drawVignette() {
+    const g = ctx.createRadialGradient(W / 2, H * 0.55, H * 0.2, W / 2, H * 0.55, H * 0.85);
+    g.addColorStop(0, "rgba(0,0,0,0)");
+    g.addColorStop(1, "rgba(0,0,0,0.72)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main loop
+  // ---------------------------------------------------------------------------
+  let last = performance.now();
+  let storm = 0; // 0..1 intensity, ramps up after first interaction
+  let started = false;
+
+  function frame(now) {
+    let dt = (now - last) / 1000;
+    last = now;
+    dt = Math.min(dt, 0.05);
+    const t = now / 1000;
+
+    // storm intensity ramp
+    storm = lerp(storm, started ? 1 : 0.55, 0.01);
+
+    // schedule lightning (more frequent as storm builds)
+    nextStrike -= dt * (0.6 + storm);
+    if (nextStrike <= 0) {
+      triggerLightning();
+      nextStrike = rand(2, 7) * (1.2 - storm * 0.6);
+      // chance of an immediate second flicker
+      if (Math.random() < 0.4) setTimeout(() => { if (Math.random() < 0.8) triggerLightning(); }, rand(60, 180));
+    }
+
+    ctx.clearRect(0, 0, W, H);
+    drawSky(t);
+    drawSea(t);
+    drawRaft(t);
+    drawRain(dt, t);
+    drawLightning(dt);
+    drawFlashOverlay();
+    drawVignette();
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  // Interaction: clicking summons a strike + intensifies the storm
+  function poke() {
+    started = true;
+    triggerLightning();
+    hint.style.opacity = "0";
+  }
+  window.addEventListener("pointerdown", poke);
+  window.addEventListener("keydown", poke);
+
+  // fade the hint regardless after a while
+  setTimeout(() => { hint.style.opacity = "0"; }, 9000);
+})();
+</script>
+</body>
+</html>
