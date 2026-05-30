@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Abyss — A Night at Sea (WebGL)</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #02030a; overflow: hidden; }
+  #app { display: block; width: 100vw; height: 100vh; }
+  #overlay {
+    position: fixed; inset: 0; display: flex; align-items: flex-end; justify-content: center;
+    pointer-events: none; font-family: Georgia, 'Times New Roman', serif;
+    color: rgba(170,190,210,0.32); letter-spacing: 0.35em; text-transform: uppercase;
+    font-size: 12px; padding-bottom: 26px; text-shadow: 0 0 12px rgba(0,0,0,0.95);
+  }
+  #hint {
+    position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
+    font-family: Georgia, serif; color: rgba(150,170,190,0.28); font-size: 11px;
+    letter-spacing: 0.2em; pointer-events: none; transition: opacity 2.5s ease;
+  }
+  #loading {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-family: Georgia, serif; color: rgba(150,170,190,0.6); font-size: 14px;
+    letter-spacing: 0.3em; background: #02030a; z-index: 10;
+  }
+</style>
+</head>
+<body>
+  <div id="loading">DESCENDING INTO THE DARK…</div>
+  <canvas id="app"></canvas>
+  <div id="overlay">Alone &nbsp;·&nbsp; Adrift &nbsp;·&nbsp; Insignificant</div>
+  <div id="hint">move mouse to look &nbsp;·&nbsp; click to summon the storm</div>
+
+<script src="./three.min.js"></script>
+<script>
+(() => {
+  "use strict";
+  if (!window.THREE) {
+    document.getElementById("loading").textContent = "WebGL library failed to load (need internet).";
+    return;
+  }
+  const T = window.THREE;
+
+  // ===========================================================================
+  // Ocean wave definition — shared by GPU shader and CPU buoyancy sampling.
+  // A stack of Gerstner waves: a few huge slow swells + progressively finer
+  // chop. This is the single source of truth; we generate GLSL from it.
+  // ===========================================================================
+  const G = 9.81;
+  const RAW = [
+    // [dirX, dirZ, wavelength(m), amplitude(m), steepness]
+    [ 1.0,  0.15, 120, 4.6, 0.62],
+    [ 0.8,  0.60,  58, 2.3, 0.68],
+    [-0.6,  0.80,  33, 1.15,0.72],
+    [ 0.3, -1.00,  19, 0.62,0.78],
+    [-1.0,  0.40,  12, 0.34,0.82],
+    [ 0.65, 0.95,   8, 0.17,0.85],
+  ];
+  const WAVES = RAW.map(([dx, dz, L, A, Q]) => {
+    const len = Math.hypot(dx, dz);
+    const Dx = dx / len, Dz = dz / len;
+    const k = (2 * Math.PI) / L;
+    const w = Math.sqrt(G * k);   // deep-water dispersion
+    return { Dx, Dz, k, A, Q, w, WA: k * A };
+  });
+
+  const glf = (x) => {
+    let s = x.toFixed(6);
+    if (!s.includes(".")) s += ".0";
+    return s;
+  };
+
+  // Generate the per-wave GLSL summation used in the vertex shader.
+  function genWaveGLSL() {
+    let s = "";
+    for (const v of WAVES) {
+      s += `  {
+    float f = ${glf(v.k * v.Dx)} * wx + ${glf(v.k * v.Dz)} * wz - ${glf(v.w)} * uTime;
+    float c = cos(f); float si = sin(f);
+    dx += ${glf(v.Q * v.A * v.Dx)} * c;
+    dz += ${glf(v.Q * v.A * v.Dz)} * c;
+    dy += ${glf(v.A)} * si;
+    nx += ${glf(v.Dx * v.WA)} * c;
+    nz += ${glf(v.Dz * v.WA)} * c;
+    ny += ${glf(v.Q * v.WA)} * si;
+  }\n`;
+    }
+    return s;
+  }
+
+  // CPU version for the raft & camera buoyancy.
+  function sampleWater(x, z, t) {
+    let dy = 0, nx = 0, ny = 0, nz = 0;
+    for (const v of WAVES) {
+      const f = v.k * (v.Dx * x + v.Dz * z) - v.w * t;
+      const c = Math.cos(f), s = Math.sin(f);
+      dy += v.A * s;
+      nx += v.Dx * v.WA * c;
+      nz += v.Dz * v.WA * c;
+      ny += v.Q * v.WA * s;
+    }
+    const n = new T.Vector3(-nx, 1.0 - ny, -nz).normalize();
+    return { y: dy, n };
+  }
+
+  // ===========================================================================
+  // Renderer / scene / camera
+  // ===========================================================================
+  const canvas = document.getElementById("app");
+  const renderer = new T.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.toneMapping = T.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 0.72;
+  renderer.outputEncoding = T.sRGBEncoding;
+
+  const scene = new T.Scene();
+  const FOG_COLOR = new T.Color(0x05070e);
+  scene.background = FOG_COLOR.clone();
+  scene.fog = new T.FogExp2(0x05070e, 0.024);
+
+  const camera = new T.PerspectiveCamera(62, window.innerWidth / window.innerHeight, 0.1, 4000);
+  camera.position.set(0, 4, 9);
+
+  // ===========================================================================
+  // Lights — cold moon, near-black ambient, a punchy lightning light, lantern.
+  // ===========================================================================
+  const ambient = new T.AmbientLight(0x0a1424, 0.55);
+  scene.add(ambient);
+
+  const moonDir = new T.Vector3(-0.4, 0.55, -0.7).normalize();
+  const moon = new T.DirectionalLight(0x2a3a52, 0.6);
+  moon.position.copy(moonDir);
+  scene.add(moon);
+
+  const lightningLight = new T.DirectionalLight(0xa9c0ff, 0.0);
+  lightningLight.position.set(0.3, 0.8, -1.0);
+  scene.add(lightningLight);
+
+  const lantern = new T.PointLight(0xff9a3c, 1.1, 22, 2.0);
+  scene.add(lantern);
+
+  // ===========================================================================
+  // Sky dome — gradient + lightning flare
+  // ===========================================================================
+  const skyMat = new T.ShaderMaterial({
+    side: T.BackSide, depthWrite: false, fog: false,
+    uniforms: {
+      uTop: { value: new T.Color(0x03040a) },
+      uHorizon: { value: new T.Color(0x0a1018) },
+      uFlash: { value: 0 },
+      uFlashColor: { value: new T.Color(0x9fb0d8) },
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main(){
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0);
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying vec3 vDir;
+      uniform vec3 uTop, uHorizon, uFlashColor;
+      uniform float uFlash;
+      void main(){
+        float h = clamp(vDir.y*1.4 + 0.15, 0.0, 1.0);
+        vec3 col = mix(uHorizon, uTop, pow(h, 0.8));
+        // lightning blooms from the lower sky
+        float bloom = (1.0 - h) * uFlash;
+        col += uFlashColor * bloom * 1.4;
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
+  const sky = new T.Mesh(new T.SphereGeometry(2000, 32, 16), skyMat);
+  scene.add(sky);
+
+  // ===========================================================================
+  // OCEAN — GPU Gerstner displacement + analytic normals, fresnel, foam, fog.
+  // ===========================================================================
+  const oceanUniforms = {
+    uTime: { value: 0 },
+    uLightning: { value: 0 },
+    uMoonDir: { value: moonDir.clone() },
+    uFogColor: { value: FOG_COLOR.clone() },
+    uFogDensity: { value: 0.024 },
+    uFlashDir: { value: new T.Vector3(0.3, 0.8, -1.0).normalize() },
+  };
+
+  const oceanMat = new T.ShaderMaterial({
+    side: T.DoubleSide,
+    fog: false,
+    uniforms: oceanUniforms,
+    vertexShader: `
+      precision highp float;
+      uniform float uTime;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vFoam;
+      void main(){
+        float wx = position.x;
+        float wz = position.z;
+        float dx=0.0, dy=0.0, dz=0.0;
+        float nx=0.0, ny=0.0, nz=0.0;
+${genWaveGLSL()}
+        vec3 displaced = vec3(position.x + dx, dy, position.z + dz);
+        vNormal = normalize(vec3(-nx, 1.0 - ny, -nz));
+        vFoam = ny;                       // crest pinch -> whitecaps
+        vec4 world = modelMatrix * vec4(displaced, 1.0);
+        vWorld = world.xyz;
+        gl_Position = projectionMatrix * viewMatrix * world;
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying vec3 vWorld;
+      varying vec3 vNormal;
+      varying float vFoam;
+      uniform float uLightning;
+      uniform vec3 uMoonDir;
+      uniform vec3 uFlashDir;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+
+      void main(){
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(cameraPosition - vWorld);
+        if (dot(N, V) < 0.0) N = -N;       // keep normals facing the eye
+
+        float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+        fres = 0.04 + 0.96 * fres;
+
+        vec3 deep   = vec3(0.006, 0.016, 0.026);
+        vec3 shallow= vec3(0.012, 0.030, 0.045);
+        vec3 skyTint= vec3(0.03, 0.05, 0.085);
+
+        vec3 col = mix(deep, shallow, clamp(N.y, 0.0, 1.0));
+        col = mix(col, skyTint, fres * 0.65);
+
+        // cold moon specular
+        vec3 Hm = normalize(uMoonDir + V);
+        float specM = pow(max(dot(N, Hm), 0.0), 120.0);
+        col += specM * vec3(0.18, 0.26, 0.38);
+
+        // foam on sharp crests + a little broken noise
+        float foam = smoothstep(0.45, 0.95, vFoam);
+        float grain = hash(floor(vWorld.xz * 1.5));
+        foam *= 0.55 + 0.45 * grain;
+        col = mix(col, vec3(0.55, 0.63, 0.74), foam * 0.9);
+
+        // lightning: a hard blue-white flash + sharp specular streak
+        vec3 Hl = normalize(uFlashDir + V);
+        float specL = pow(max(dot(N, Hl), 0.0), 60.0);
+        col += uLightning * (0.05 + specL * 2.2 + foam * 0.6) * vec3(0.72, 0.82, 1.0);
+
+        // exponential fog into the murk
+        float dist = length(cameraPosition - vWorld);
+        float fog = 1.0 - exp(-uFogDensity * uFogDensity * dist * dist);
+        vec3 fogCol = uFogColor + uLightning * vec3(0.10, 0.13, 0.18);
+        col = mix(col, fogCol, clamp(fog, 0.0, 1.0));
+
+        gl_FragColor = vec4(col, 1.0);
+      }`,
+  });
+
+  const oceanGeo = new T.PlaneGeometry(1400, 1400, 420, 420);
+  oceanGeo.rotateX(-Math.PI / 2);   // lay flat in XZ, +Y up
+  const ocean = new T.Mesh(oceanGeo, oceanMat);
+  scene.add(ocean);
+
+  // ===========================================================================
+  // RAFT + MAN
+  // ===========================================================================
+  const raft = new T.Group();
+  const wood = new T.MeshStandardMaterial({ color: 0x2a2014, roughness: 0.95, metalness: 0.0 });
+  const woodDark = new T.MeshStandardMaterial({ color: 0x180f08, roughness: 1.0 });
+
+  // logs along Z, laid side by side along X
+  const logGeo = new T.CylinderGeometry(0.28, 0.28, 4.0, 8);
+  logGeo.rotateX(Math.PI / 2);
+  for (let i = -2; i <= 2; i++) {
+    const log = new T.Mesh(logGeo, wood);
+    log.position.set(i * 0.56, 0, 0);
+    raft.add(log);
+  }
+  // cross lashings
+  const tieGeo = new T.BoxGeometry(3.2, 0.12, 0.18);
+  [-1.4, 1.4].forEach((z) => {
+    const tie = new T.Mesh(tieGeo, woodDark);
+    tie.position.set(0, 0.26, z);
+    raft.add(tie);
+  });
+  // a small leaning mast
+  const mast = new T.Mesh(new T.CylinderGeometry(0.06, 0.08, 3.0, 6), woodDark);
+  mast.position.set(1.3, 1.4, -1.2);
+  mast.rotation.z = 0.12;
+  raft.add(mast);
+
+  // the man — hunched silhouette
+  const man = new T.Group();
+  const skin = new T.MeshStandardMaterial({ color: 0x0c0c0e, roughness: 1.0 });
+  const torsoGeo = (typeof T.CapsuleGeometry === "function")
+    ? new T.CapsuleGeometry(0.42, 0.7, 4, 8)
+    : new T.CylinderGeometry(0.42, 0.36, 1.1, 10);
+  const torso = new T.Mesh(torsoGeo, skin);
+  torso.position.set(0, 0.95, 0);
+  torso.rotation.x = -0.55;          // hunched forward
+  man.add(torso);
+  const head = new T.Mesh(new T.SphereGeometry(0.26, 12, 10), skin);
+  head.position.set(0, 1.42, -0.45);
+  man.add(head);
+  // knees / huddle
+  const knees = new T.Mesh(new T.SphereGeometry(0.4, 10, 8), skin);
+  knees.position.set(0, 0.62, -0.5);
+  knees.scale.set(1.1, 0.8, 1.0);
+  man.add(knees);
+  man.position.set(0, 0.3, 0);
+  raft.add(man);
+
+  scene.add(raft);
+
+  // ===========================================================================
+  // RAIN — GPU line streaks, recomputed each frame from a seed in the shader.
+  // Parented to a follower so the rain box stays around the camera.
+  // ===========================================================================
+  const RAIN = 9000;
+  const rainGeo = new T.BufferGeometry();
+  const seeds = new Float32Array(RAIN * 2 * 3);
+  const tips = new Float32Array(RAIN * 2);
+  for (let i = 0; i < RAIN; i++) {
+    const x = (Math.random() - 0.5) * 90;
+    const y = Math.random() * 70;
+    const z = (Math.random() - 0.5) * 90;
+    seeds[i * 6 + 0] = x; seeds[i * 6 + 1] = y; seeds[i * 6 + 2] = z;
+    seeds[i * 6 + 3] = x; seeds[i * 6 + 4] = y; seeds[i * 6 + 5] = z;
+    tips[i * 2 + 0] = 0;  // head
+    tips[i * 2 + 1] = 1;  // tail (streak)
+  }
+  rainGeo.setAttribute("aSeed", new T.BufferAttribute(seeds, 3));
+  rainGeo.setAttribute("aTip", new T.BufferAttribute(tips, 1));
+
+  const rainMat = new T.ShaderMaterial({
+    transparent: true, depthWrite: false, blending: T.AdditiveBlending, fog: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uTop: { value: 60.0 },
+      uRange: { value: 70.0 },
+      uSpeed: { value: 55.0 },
+      uWind: { value: new T.Vector2(-7.0, 2.0) },
+      uStreak: { value: 2.4 },
+      uOpacity: { value: 0.7 },
+    },
+    vertexShader: `
+      precision highp float;
+      attribute vec3 aSeed;
+      attribute float aTip;
+      uniform float uTime, uTop, uRange, uSpeed, uStreak, uOpacity;
+      uniform vec2 uWind;
+      varying float vA;
+      void main(){
+        float fall = mod(uTime * uSpeed + aSeed.y * 7.13, uRange);
+        float y = uTop - fall;
+        vec3 p = vec3(aSeed.x + uWind.x * fall * 0.02,
+                      y,
+                      aSeed.z + uWind.y * fall * 0.02);
+        if (aTip > 0.5) {
+          p.y += uStreak;                       // streak points up the velocity
+          p.x -= uWind.x * 0.02 * uStreak;
+          p.z -= uWind.y * 0.02 * uStreak;
+        }
+        vA = uOpacity;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+      }`,
+    fragmentShader: `
+      precision highp float;
+      varying float vA;
+      void main(){ gl_FragColor = vec4(0.62, 0.72, 0.85, vA); }`,
+  });
+  const rain = new T.LineSegments(rainGeo, rainMat);
+  rain.frustumCulled = false;
+  const rainRig = new T.Object3D();   // follows camera xz, no rotation
+  rainRig.add(rain);
+  scene.add(rainRig);
+
+  // ===========================================================================
+  // LIGHTNING bolt geometry (regenerated per strike)
+  // ===========================================================================
+  const boltMat = new T.LineBasicMaterial({
+    color: 0xcdd8ff, transparent: true, opacity: 0, blending: T.AdditiveBlending,
+    depthWrite: false, fog: false, linewidth: 2,
+  });
+  let boltGeo = new T.BufferGeometry();
+  boltGeo.setAttribute("position", new T.BufferAttribute(new Float32Array(300), 3));
+  const bolt = new T.LineSegments(boltGeo, boltMat);
+  bolt.frustumCulled = false;
+  scene.add(bolt);
+
+  function rebuildBolt() {
+    const segs = [];
+    const baseX = (Math.random() - 0.5) * 120;
+    const baseZ = -70 - Math.random() * 40;
+    let x = baseX, y = 120, z = baseZ;
+    const pts = [[x, y, z]];
+    const steps = 14 + Math.floor(Math.random() * 8);
+    for (let i = 0; i < steps; i++) {
+      x += (Math.random() - 0.5) * 14;
+      z += (Math.random() - 0.5) * 8;
+      y -= (110 / steps) + (Math.random() - 0.5) * 4;
+      pts.push([x, y, z]);
+    }
+    const push = (path) => {
+      for (let i = 0; i < path.length - 1; i++) {
+        segs.push(...path[i], ...path[i + 1]);
+      }
+    };
+    push(pts);
+    // a fork or two
+    for (let i = 4; i < pts.length - 2; i++) {
+      if (Math.random() < 0.25) {
+        let fx = pts[i][0], fy = pts[i][1], fz = pts[i][2];
+        const fpath = [[fx, fy, fz]];
+        const fs = 2 + Math.floor(Math.random() * 4);
+        for (let j = 0; j < fs; j++) {
+          fx += (Math.random() - 0.5) * 16;
+          fy -= 6 + Math.random() * 8;
+          fz += (Math.random() - 0.5) * 8;
+          fpath.push([fx, fy, fz]);
+        }
+        push(fpath);
+      }
+    }
+    boltGeo.dispose();
+    boltGeo = new T.BufferGeometry();
+    boltGeo.setAttribute("position", new T.Float32BufferAttribute(segs, 3));
+    bolt.geometry = boltGeo;
+    return new T.Vector3(baseX, 60, baseZ);
+  }
+
+  // flash state
+  let flash = 0;                 // 0..1 ambient brightness
+  let boltLife = 0;
+  let nextStrike = 2.0;
+  let storm = 0.55;              // intensity, ramps after first click
+  let started = false;
+
+  function strike() {
+    const src = rebuildBolt();
+    lightningLight.position.copy(src).normalize();
+    oceanUniforms.uFlashDir.value.copy(lightningLight.position);
+    flash = Math.min(1.2, flash + 0.9 + Math.random() * 0.3);
+    boltLife = 0.18;
+  }
+
+  // ===========================================================================
+  // Input — look around with the mouse; click intensifies the storm.
+  // ===========================================================================
+  let yaw = 0, pitch = 0, targetYaw = 0, targetPitch = 0;
+  window.addEventListener("pointermove", (e) => {
+    const nx = e.clientX / window.innerWidth - 0.5;
+    const ny = e.clientY / window.innerHeight - 0.5;
+    targetYaw = -nx * 0.6;
+    targetPitch = -ny * 0.3;
+  });
+  function poke() {
+    started = true;
+    strike();
+    const h = document.getElementById("hint");
+    if (h) h.style.opacity = "0";
+  }
+  window.addEventListener("pointerdown", poke);
+  window.addEventListener("keydown", poke);
+
+  window.addEventListener("resize", () => {
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(window.innerWidth, window.innerHeight);
+  });
+
+  // ===========================================================================
+  // Animation loop
+  // ===========================================================================
+  const clock = new T.Clock();
+  let elapsed = 0;
+  const tmpQuat = new T.Quaternion();
+  const upVec = new T.Vector3(0, 1, 0);
+
+  document.getElementById("loading").style.display = "none";
+
+  function animate() {
+    requestAnimationFrame(animate);
+    const dt = Math.min(clock.getDelta(), 0.05);
+    elapsed += dt;
+    const t = elapsed;
+
+    storm = T.MathUtils.lerp(storm, started ? 1.0 : 0.55, 0.01);
+
+    oceanUniforms.uTime.value = t;
+    rainMat.uniforms.uTime.value = t;
+    rainMat.uniforms.uOpacity.value = 0.55 + storm * 0.3;
+    skyMat.uniforms.uTop.value.lerpColors(new T.Color(0x03040a), new T.Color(0x05060e), 0);
+
+    // lightning scheduling
+    nextStrike -= dt * (0.55 + storm * 0.9);
+    if (nextStrike <= 0) {
+      strike();
+      nextStrike = (1.6 + Math.random() * 5) * (1.25 - storm * 0.6);
+      if (Math.random() < 0.45) setTimeout(() => { if (Math.random() < 0.85) strike(); }, 60 + Math.random() * 160);
+    }
+    flash = Math.max(0, flash - dt * 2.2);
+    boltLife = Math.max(0, boltLife - dt);
+    boltMat.opacity = boltLife > 0 ? Math.min(1, boltLife / 0.18) * 0.95 : 0;
+
+    oceanUniforms.uLightning.value = flash;
+    skyMat.uniforms.uFlash.value = flash;
+    lightningLight.intensity = flash * 5.0;
+    const fogFlash = Math.min(1, flash);
+    scene.fog.color.copy(FOG_COLOR).lerp(new T.Color(0x161d2c), fogFlash * 0.8);
+    scene.background.copy(scene.fog.color);
+
+    // ---- raft buoyancy ----
+    raft.position.x = Math.sin(t * 0.07) * 4.0;
+    raft.position.z = -9.0 + Math.sin(t * 0.05) * 2.0;
+    const rs = sampleWater(raft.position.x, raft.position.z, t);
+    raft.position.y = rs.y;
+    tmpQuat.setFromUnitVectors(upVec, rs.n);
+    raft.quaternion.slerp(tmpQuat, 0.25);
+    raft.rotateY(0); // keep facing forward (-Z); man faces the waves
+
+    // lantern rides the raft
+    lantern.position.set(raft.position.x + 1.1, raft.position.y + 1.7, raft.position.z - 1.0);
+    lantern.intensity = 1.1 + Math.sin(t * 9 + Math.sin(t * 23)) * 0.35;
+
+    // ---- camera rides the swell behind the man, looking at the waves ----
+    yaw = T.MathUtils.lerp(yaw, targetYaw, 0.05);
+    pitch = T.MathUtils.lerp(pitch, targetPitch, 0.05);
+    const camX = Math.sin(t * 0.06) * 1.2;
+    const camZ = 5.5 + Math.sin(t * 0.08) * 0.5;
+    const cs = sampleWater(camX, camZ, t);
+    camera.position.set(camX, cs.y + 1.7, camZ);
+
+    const look = new T.Vector3(
+      raft.position.x + Math.sin(yaw) * 8.0,
+      raft.position.y + 2.4 + pitch * 8.0,
+      raft.position.z - Math.cos(yaw) * 4.0
+    );
+    camera.lookAt(look);
+    camera.rotation.z += Math.sin(t * 0.9) * 0.012;   // uneasy roll
+
+    rainRig.position.set(camera.position.x, 0, camera.position.z);
+
+    renderer.render(scene, camera);
+  }
+  animate();
+
+  setTimeout(() => { const h = document.getElementById("hint"); if (h) h.style.opacity = "0"; }, 10000);
+})();
+</script>
+</body>
+</html>
